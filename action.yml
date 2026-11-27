@@ -26,164 +26,150 @@ inputs:
 runs:
   using: 'composite'
   steps:
-    - name: Fast Bootstrap studio2201 Binaries
+    - name: Bootstrap studio2201 Pinned Binaries
       shell: bash
+      env:
+        INPUT_TOOLS: ${{ inputs.tools }}
       run: |
-        echo "==> studio2201 suite fast bootstrap (<2s)..."
+        echo "==> studio2201 suite bootstrap (pinned GitHub Releases + SHA-256)..."
         DEST="${XDG_BIN_HOME:-$HOME/.local/bin}"
+        TMP=$(mktemp -d)
+        trap 'rm -rf "$TMP"' EXIT
         mkdir -p "$DEST"
-        NEEDED=""
-        for t in snip vigil aegis proven boneyard; do
-          if [[ "${{ inputs.tools }}" == "all" || "${{ inputs.tools }}" =~ $t ]]; then
-            command -v "$t" >/dev/null 2>&1 || NEEDED="${NEEDED}${NEEDED:+ }$t"
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64) TARGET="x86_64-unknown-linux-musl" ;;
+          Linux-aarch64|Linux-arm64) TARGET="aarch64-unknown-linux-musl" ;;
+          Darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
+          Darwin-arm64|Darwin-aarch64) TARGET="aarch64-apple-darwin" ;;
+          *) echo "::error::Unsupported platform $(uname -s)-$(uname -m)"; exit 1 ;;
+        esac
+        for spec in snip:v0.2.9 vigil:v0.2.11 aegis:v0.2.10 proven:v0.2.9 boneyard:v0.2.9; do
+          t="${spec%%:*}"; tag="${spec#*:}"
+          [[ "$INPUT_TOOLS" == "all" || "$INPUT_TOOLS" == *"$t"* ]] || continue
+          command -v "$t" >/dev/null 2>&1 && continue
+          ASSET="${t}-${TARGET}.tar.gz"
+          URL="https://github.com/studio2201/${t}/releases/download/${tag}/${ASSET}"
+          curl -fsSL --retry 3 "$URL" -o "$TMP/$ASSET"
+          curl -fsSL --retry 3 "${URL}.sha256" -o "$TMP/${ASSET}.sha256"
+          EXPECTED=$(awk '{print $1}' "$TMP/${ASSET}.sha256")
+          [[ "$EXPECTED" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::Invalid SHA-256 for $ASSET"; exit 1; }
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$TMP" && printf '%s  %s\n' "$EXPECTED" "$ASSET" | sha256sum --strict --check -)
+          else
+            (cd "$TMP" && printf '%s  %s\n' "$EXPECTED" "$ASSET" | shasum -a 256 --check -)
           fi
+          tar -xzf "$TMP/$ASSET" -C "$DEST" "$t" && chmod 755 "$DEST/$t"
         done
-        if [ -n "$NEEDED" ]; then
-          INSTALLER="${{ github.action_path }}/install.sh"
-          if [ ! -f "$INSTALLER" ]; then
-            INSTALLER="/tmp/studio2201-install.sh"
-            curl -fsSL --retry 3 https://studio2201.com/install.sh -o "$INSTALLER"
-          fi
-          sh "$INSTALLER" --dest "$DEST" $NEEDED
-        fi
         echo "$DEST" >> "$GITHUB_PATH"
 
     - name: Execute studio2201 Suite Inspections
       id: run_suite
       shell: bash
+      env:
+        INPUT_TOOLS: ${{ inputs.tools }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_FORMAT: ${{ inputs.format }}
       run: |
         export PATH="${XDG_BIN_HOME:-$HOME/.local/bin}:$PATH"
-        TARGET="${{ inputs.path }}"
+        TARGET="$INPUT_PATH"
         FAILED=0
-
         declare -A TOOL_STATUS TOOL_BADGE
 
         # 1. Snip Diff Gate
-        if [[ "${{ inputs.tools }}" == "all" || "${{ inputs.tools }}" =~ "snip" ]]; then
+        if [[ "$INPUT_TOOLS" == "all" || "$INPUT_TOOLS" == *"snip"* ]]; then
           echo "==> Running Snip diff audit..."
           DIFF=""
-          if [ -n "$GITHUB_BASE_REF" ]; then
-            DIFF=$(git diff "origin/$GITHUB_BASE_REF...HEAD" 2>/dev/null || true)
-          fi
+          [ -n "${GITHUB_BASE_REF:-}" ] && DIFF=$(git diff "origin/$GITHUB_BASE_REF...HEAD" 2>/dev/null || true)
           [ -z "$DIFF" ] && DIFF=$(git diff HEAD~1 2>/dev/null || true)
           [ -z "$DIFF" ] && DIFF=$(git diff --staged 2>/dev/null || true)
-
           set +e
           if [ -n "$DIFF" ]; then
-            echo "$DIFF" | snip --format markdown > snip_report.md 2>&1
-            EC=$?
+            printf '%s\n' "$DIFF" | snip --format "$INPUT_FORMAT" > snip_report.md 2>&1; EC=$?
           else
-            echo "No changed diff lines detected." | snip --format markdown > snip_report.md 2>&1
-            EC=$?
+            echo "No changed diff lines detected." | snip --format "$INPUT_FORMAT" > snip_report.md 2>&1; EC=$?
           fi
           set -e
-
           if [ $EC -eq 0 ]; then
-            TOOL_STATUS["snip"]="🟢 SHIP"
-            TOOL_BADGE["snip"]="https://img.shields.io/badge/Snip-SHIP-brightgreen"
+            TOOL_STATUS["snip"]="🟢 SHIP"; TOOL_BADGE["snip"]="https://img.shields.io/badge/Snip-SHIP-brightgreen"
           else
-            TOOL_STATUS["snip"]="🔴 BLOCK"
-            TOOL_BADGE["snip"]="https://img.shields.io/badge/Snip-BLOCK-red"
-            FAILED=1
+            TOOL_STATUS["snip"]="🔴 BLOCK"; TOOL_BADGE["snip"]="https://img.shields.io/badge/Snip-BLOCK-red"; FAILED=1
           fi
         fi
 
         # 2. Vigil Dependency Dormancy
-        if [[ "${{ inputs.tools }}" == "all" || "${{ inputs.tools }}" =~ "vigil" ]]; then
+        if [[ "$INPUT_TOOLS" == "all" || "$INPUT_TOOLS" == *"vigil"* ]]; then
           echo "==> Running Vigil manifest scan..."
-          MANIFEST=$(find "$TARGET" -maxdepth 3 \
-            \( -name "Cargo.lock" -o -name "package.json" \
-            -o -name "requirements.txt" -o -name "go.mod" \) \
-            2>/dev/null | head -n 1)
+          MANIFEST=$(find "$TARGET" -maxdepth 3 \( -name "Cargo.lock" -o -name "package.json" -o -name "requirements.txt" -o -name "go.mod" \) 2>/dev/null | head -n 1)
           if [ -n "$MANIFEST" ]; then
             set +e
-            vigil scan "$MANIFEST" --format markdown > vigil_report.md 2>&1
-            EC=$?
+            vigil scan "$MANIFEST" --format "$INPUT_FORMAT" > vigil_report.md 2>&1; EC=$?
             set -e
             if [ $EC -eq 0 ]; then
-              TOOL_STATUS["vigil"]="🟢 COMPLIANT"
-              TOOL_BADGE["vigil"]="https://img.shields.io/badge/Vigil-COMPLIANT-brightgreen"
+              TOOL_STATUS["vigil"]="🟢 COMPLIANT"; TOOL_BADGE["vigil"]="https://img.shields.io/badge/Vigil-COMPLIANT-brightgreen"
             else
-              TOOL_STATUS["vigil"]="🔴 DORMANT"
-              TOOL_BADGE["vigil"]="https://img.shields.io/badge/Vigil-DORMANT-red"
-              FAILED=1
+              TOOL_STATUS["vigil"]="🔴 DORMANT"; TOOL_BADGE["vigil"]="https://img.shields.io/badge/Vigil-DORMANT-red"; FAILED=1
             fi
           else
             echo "No supported dependency manifest found in $TARGET." > vigil_report.md
-            TOOL_STATUS["vigil"]="⚪ SKIPPED"
-            TOOL_BADGE["vigil"]="https://img.shields.io/badge/Vigil-SKIPPED-lightgrey"
+            TOOL_STATUS["vigil"]="⚪ SKIPPED"; TOOL_BADGE["vigil"]="https://img.shields.io/badge/Vigil-SKIPPED-lightgrey"
           fi
         fi
 
         # 3. Aegis PQC Scanner
-        if [[ "${{ inputs.tools }}" == "all" || "${{ inputs.tools }}" =~ "aegis" ]]; then
+        if [[ "$INPUT_TOOLS" == "all" || "$INPUT_TOOLS" == *"aegis"* ]]; then
           echo "==> Running Aegis PQC scan..."
           set +e
-          aegis scan "$TARGET" --format markdown > aegis_report.md 2>&1
-          EC=$?
+          aegis scan "$TARGET" --format "$INPUT_FORMAT" > aegis_report.md 2>&1; EC=$?
           set -e
           if [ $EC -eq 0 ]; then
-            TOOL_STATUS["aegis"]="🟢 COMPLIANT"
-            TOOL_BADGE["aegis"]="https://img.shields.io/badge/Aegis-COMPLIANT-brightgreen"
+            TOOL_STATUS["aegis"]="🟢 COMPLIANT"; TOOL_BADGE["aegis"]="https://img.shields.io/badge/Aegis-COMPLIANT-brightgreen"
           else
-            TOOL_STATUS["aegis"]="🔴 NON-COMPLIANT"
-            TOOL_BADGE["aegis"]="https://img.shields.io/badge/Aegis-NON--COMPLIANT-red"
-            FAILED=1
+            TOOL_STATUS["aegis"]="🔴 NON-COMPLIANT"; TOOL_BADGE["aegis"]="https://img.shields.io/badge/Aegis-NON--COMPLIANT-red"; FAILED=1
           fi
         fi
 
         # 4. Proven Attestor
-        if [[ "${{ inputs.tools }}" == "all" || "${{ inputs.tools }}" =~ "proven" ]]; then
+        if [[ "$INPUT_TOOLS" == "all" || "$INPUT_TOOLS" == *"proven"* ]]; then
           echo "==> Proven Attestor ready..."
           ARTIFACT=$(find "$TARGET" -maxdepth 3 \( -path "*/target/release/*" -o -path "*/dist/*" \) -type f ! -name "*.*" 2>/dev/null | head -n 1)
           if [ -n "$ARTIFACT" ]; then
             set +e
-            proven hash "$ARTIFACT" > proven_report.md 2>&1
-            EC=$?
+            proven hash "$ARTIFACT" > proven_report.md 2>&1; EC=$?
             set -e
             if [ $EC -eq 0 ]; then
-              TOOL_STATUS["proven"]="🟢 READY"
-              TOOL_BADGE["proven"]="https://img.shields.io/badge/Proven-READY-brightgreen"
+              TOOL_STATUS["proven"]="🟢 READY"; TOOL_BADGE["proven"]="https://img.shields.io/badge/Proven-READY-brightgreen"
             else
-              TOOL_STATUS["proven"]="⚪ ACTIVE"
-              TOOL_BADGE["proven"]="https://img.shields.io/badge/Proven-ACTIVE-blue"
+              TOOL_STATUS["proven"]="⚪ ACTIVE"; TOOL_BADGE["proven"]="https://img.shields.io/badge/Proven-ACTIVE-blue"
             fi
           else
-            echo "Proven ML-DSA-65 post-quantum attestor ready for build artifacts." > proven_report.md
-            TOOL_STATUS["proven"]="⚪ ACTIVE"
-            TOOL_BADGE["proven"]="https://img.shields.io/badge/Proven-ACTIVE-blue"
+            echo "Proven attestor ready for build artifacts." > proven_report.md
+            TOOL_STATUS["proven"]="⚪ ACTIVE"; TOOL_BADGE["proven"]="https://img.shields.io/badge/Proven-ACTIVE-blue"
           fi
         fi
 
         # 5. Boneyard Tech Debt
-        if [[ "${{ inputs.tools }}" == "all" || "${{ inputs.tools }}" =~ "boneyard" ]]; then
+        if [[ "$INPUT_TOOLS" == "all" || "$INPUT_TOOLS" == *"boneyard"* ]]; then
           echo "==> Running Boneyard scan..."
           HALL=$(find "$TARGET" -maxdepth 2 \( -name "hall.json" -o -name "catalog.json" \) 2>/dev/null | head -n 1)
           if [ -n "$HALL" ]; then
             set +e
-            boneyard scan -i "$HALL" --format markdown > boneyard_report.md 2>&1
-            EC=$?
+            boneyard scan -i "$HALL" --format "$INPUT_FORMAT" > boneyard_report.md 2>&1; EC=$?
             set -e
             if [ $EC -eq 0 ]; then
-              TOOL_STATUS["boneyard"]="🟢 HEALTHY"
-              TOOL_BADGE["boneyard"]="https://img.shields.io/badge/Boneyard-HEALTHY-brightgreen"
+              TOOL_STATUS["boneyard"]="🟢 HEALTHY"; TOOL_BADGE["boneyard"]="https://img.shields.io/badge/Boneyard-HEALTHY-brightgreen"
             else
-              TOOL_STATUS["boneyard"]="🔴 DEBT BREACH"
-              TOOL_BADGE["boneyard"]="https://img.shields.io/badge/Boneyard-DEBT--BREACH-red"
-              FAILED=1
+              TOOL_STATUS["boneyard"]="🔴 DEBT BREACH"; TOOL_BADGE["boneyard"]="https://img.shields.io/badge/Boneyard-DEBT--BREACH-red"; FAILED=1
             fi
           else
             echo "No hall.json or catalog.json found in $TARGET." > boneyard_report.md
-            TOOL_STATUS["boneyard"]="⚪ SKIPPED"
-            TOOL_BADGE["boneyard"]="https://img.shields.io/badge/Boneyard-SKIPPED-lightgrey"
+            TOOL_STATUS["boneyard"]="⚪ SKIPPED"; TOOL_BADGE["boneyard"]="https://img.shields.io/badge/Boneyard-SKIPPED-lightgrey"
           fi
         fi
 
-        # Render Unified Scorecard to $GITHUB_STEP_SUMMARY
         OVERALL_VERDICT="🟢 PASSED"
         [ $FAILED -ne 0 ] && OVERALL_VERDICT="🔴 FAILED"
-
-        if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           {
             echo "# 🛡️ studio2201 Security & Governance Scorecard"
             echo ""
@@ -192,44 +178,33 @@ runs:
             echo "| Tool | Domain | Verdict | Badge |"
             echo "| :--- | :--- | :---: | :---: |"
             for t in snip vigil aegis proven boneyard; do
-              if [ -n "${TOOL_STATUS[$t]:-}" ]; then
-                case "$t" in
-                  snip) DOMAIN="Diff & Vibe-Code Security" ;;
-                  vigil) DOMAIN="Supply-Chain Dormancy" ;;
-                  aegis) DOMAIN="Post-Quantum Cryptography" ;;
-                  proven) DOMAIN="Artifact Attestation" ;;
-                  boneyard) DOMAIN="Org Tech-Debt Radar" ;;
-                  *) DOMAIN="Security Policy" ;;
-                esac
-                echo "| **$t** | $DOMAIN | ${TOOL_STATUS[$t]} | ![$t](${TOOL_BADGE[$t]}) |"
-              fi
+              [ -n "${TOOL_STATUS[$t]:-}" ] || continue
+              case "$t" in
+                snip) DOMAIN="Diff & Vibe-Code Security" ;; vigil) DOMAIN="Supply-Chain Dormancy" ;;
+                aegis) DOMAIN="Post-Quantum Cryptography" ;; proven) DOMAIN="Artifact Attestation" ;;
+                boneyard) DOMAIN="Org Tech-Debt Radar" ;;
+              esac
+              echo "| **$t** | $DOMAIN | ${TOOL_STATUS[$t]} | ![$t](${TOOL_BADGE[$t]}) |"
             done
             for rep in snip vigil aegis proven boneyard; do
-              if [ -f "${rep}_report.md" ]; then
-                case "$rep" in
-                  snip) TITLE="Snip" ;;
-                  vigil) TITLE="Vigil" ;;
-                  aegis) TITLE="Aegis" ;;
-                  proven) TITLE="Proven" ;;
-                  boneyard) TITLE="Boneyard" ;;
-                  *) TITLE="$rep" ;;
-                esac
-                echo ""
-                echo "<details><summary><b>${TITLE} Inspection Details</b></summary>"
-                echo ""
-                cat "${rep}_report.md"
-                echo ""
-                echo "</details>"
-              fi
+              [ -f "${rep}_report.md" ] || continue
+              case "$rep" in
+                snip) TITLE="Snip" ;; vigil) TITLE="Vigil" ;; aegis) TITLE="Aegis" ;;
+                proven) TITLE="Proven" ;; boneyard) TITLE="Boneyard" ;;
+              esac
+              echo ""
+              echo "<details><summary><b>${TITLE} Inspection Details</b></summary>"
+              echo ""
+              cat "${rep}_report.md"
+              echo ""
+              echo "</details>"
             done
             echo ""
             echo "---"
-            echo "💡 **Tip:** Embed the studio2201 Governance Scorecard in your README:"
             echo "See the [Scorecard Integration Guide](https://studio2201.com/agents#badges)."
           } >> "$GITHUB_STEP_SUMMARY"
         fi
 
-        # Emit GitHub Actions Workflow Inline Annotations on PR Diffs
         if [ -f snip_report.md ]; then
           (grep -E '^\s*\[(CRITICAL|HIGH|MEDIUM|LOW)\]' snip_report.md 2>/dev/null || true) | while IFS= read -r l; do
             lvl=$(echo "$l" | sed -n 's/^[[:space:]]*\[\([A-Za-z]*\)\].*/\1/p')
@@ -246,8 +221,7 @@ runs:
         if [ "${TOOL_STATUS[aegis]:-}" = "🔴 NON-COMPLIANT" ]; then
           echo "::error file=${TARGET},title=Aegis PQC Violation::Classical cryptography violates OMB M-26-15."
         fi
-
-        if [ "$FAILED" -ne 0 ] && [ "${{ inputs.fail-on }}" = "block" ]; then
+        if [ "$FAILED" -ne 0 ] && [ "$INPUT_FAIL_ON" = "block" ]; then
           echo "::error::studio2201 security gate failed. Security violations detected."
           exit 1
         fi

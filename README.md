@@ -97,7 +97,8 @@ jobs:
 ### Workstation CLI Installation
 
 ```bash
-curl -fsSL https://studio2201.com/install.sh | sh -s all
+cargo install --git https://github.com/studio2201/cli
+studio2201 install all        # fetch verified tool binaries from GitHub Releases
 studio2201 list               # check installed tools & versions
 studio2201 check              # run audit suite locally
 studio2201 upgrade all        # upgrade tools to latest release

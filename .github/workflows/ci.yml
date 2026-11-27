@@ -8,7 +8,7 @@ on:
 
 jobs:
   verify:
-    name: Verify Doctrine, Submodules & Installer
+    name: Verify Doctrine & Submodules
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,9 +17,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Verify Installer Syntax
-        run: sh -n install.sh
 
       - name: Verify Doctrine <= 256 LOC Limit
         run: |
